@@ -131,6 +131,13 @@ To balance spatial density with attribute visualization:
 
 In other words, a red cell means the cell was significantly more active than a cyan cell in the current viewing window, but it does not mean the underlying /24 is generating a precise PPS value. For exact traffic rate information, use the global PPS counter in the status line.
 
+The status-line PPS counts only IPv4 packets that pass the active filters
+(`--port`, `--omit`, `--net`) and are not in Class D/E space. Non-IPv4 traffic
+such as IPv6 or ARP is not counted. Live capture and PCAP replay use the same
+definition, so PPS matches the dots, the RIR summary, and the detail view. The
+position, color, `--omit`, and `--net` all use the source IPv4 address, while
+`--port` matches the destination port.
+
 The detail view displays per-network PPS values from an independent one-second
 accumulator. During PCAP replay, the first second boundary after opening the
 detail view is discarded so that the first displayed value always represents a

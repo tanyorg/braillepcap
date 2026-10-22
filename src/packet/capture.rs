@@ -38,8 +38,7 @@ pub fn spawn_capture_thread(
                 let datalink = cap.get_datalink();
                 let mut start_pcap_ts: Option<Duration> = None;
                 let start_real_ts = Instant::now();
-                let mut current_pcap_sec = 0u64;
-                let mut pcap_sec_count = 0usize;
+                let mut pps_counter = PpsCounter::default();
 
                 while let Ok(packet) = cap.next_packet() {
                     let Some(pkt_ts) = safe_packet_timestamp(
@@ -48,17 +47,7 @@ pub fn spawn_capture_thread(
                     ) else {
                         continue;
                     };
-                    let pkt_sec = pkt_ts.as_secs();
-                    if current_pcap_sec == 0 {
-                        current_pcap_sec = pkt_sec;
-                    }
-
-                    let mut pps_to_send = None;
-                    if pkt_sec > current_pcap_sec {
-                        pps_to_send = Some(pcap_sec_count);
-                        pcap_sec_count = 0;
-                        current_pcap_sec = pkt_sec;
-                    }
+                    let pps_to_send = pps_counter.advance(pkt_ts.as_secs());
 
                     if replay_speed > 0.0 {
                         if start_pcap_ts.is_none() {
@@ -75,10 +64,6 @@ pub fn spawn_capture_thread(
                         }
                     }
 
-                    if observe_net.is_none() {
-                        pcap_sec_count += 1;
-                    }
-
                     if let Some((oct1, oct2, oct3, oct4)) = parse_packet(
                         packet.data,
                         datalink,
@@ -86,9 +71,8 @@ pub fn spawn_capture_thread(
                         &omit_nets,
                         observe_net.as_ref(),
                     ) {
-                        if observe_net.is_some() {
-                            pcap_sec_count += 1;
-                        }
+                        // Same definition as live capture: only packets that pass the filters
+                        pps_counter.record_match();
                         batch.push((oct1, oct2, oct3, oct4));
                     }
 
@@ -102,7 +86,7 @@ pub fn spawn_capture_thread(
                                 dots: std::mem::take(&mut batch),
                                 count,
                                 pps_stat: pps_to_send,
-                                last_pcap_sec: Some(current_pcap_sec as i64),
+                                last_pcap_sec: Some(pps_counter.current_sec() as i64),
                             })
                             .is_err()
                         {
@@ -111,13 +95,13 @@ pub fn spawn_capture_thread(
                         last_flush = Instant::now();
                     }
                 }
-                if !batch.is_empty() || pcap_sec_count > 0 {
+                if !batch.is_empty() || pps_counter.pending() > 0 {
                     let count = batch.len();
                     let _ = tx.send(BatchUpdate {
                         dots: batch,
                         count,
-                        pps_stat: Some(pcap_sec_count),
-                        last_pcap_sec: Some(current_pcap_sec as i64),
+                        pps_stat: Some(pps_counter.pending()),
+                        last_pcap_sec: Some(pps_counter.current_sec() as i64),
                     });
                 }
             }
@@ -165,6 +149,50 @@ pub fn spawn_capture_thread(
     });
 }
 
+/// Per-second packet counter for PCAP replay.
+///
+/// Seconds come from packet timestamps, not the wall clock. Only packets that pass
+/// every filter are recorded, which matches what live capture reports.
+#[derive(Debug, Default)]
+struct PpsCounter {
+    /// Second currently being counted; 0 means no packet has been seen yet
+    current_sec: u64,
+    count: usize,
+}
+
+impl PpsCounter {
+    /// Moves to the second of the next packet.
+    /// Returns the finished count of the previous second when a boundary is crossed.
+    /// Packets with an older timestamp stay in the current second.
+    fn advance(&mut self, pkt_sec: u64) -> Option<usize> {
+        if self.current_sec == 0 {
+            self.current_sec = pkt_sec;
+        }
+        if pkt_sec > self.current_sec {
+            let finished = self.count;
+            self.count = 0;
+            self.current_sec = pkt_sec;
+            Some(finished)
+        } else {
+            None
+        }
+    }
+
+    /// Records one packet that passed all filters
+    fn record_match(&mut self) {
+        self.count += 1;
+    }
+
+    fn current_sec(&self) -> u64 {
+        self.current_sec
+    }
+
+    /// Count of the second that is still in progress
+    fn pending(&self) -> usize {
+        self.count
+    }
+}
+
 fn safe_packet_timestamp(sec: i64, usec: i64) -> Option<Duration> {
     if sec < 0 || !(0..1_000_000).contains(&usec) {
         return None;
@@ -196,7 +224,7 @@ pub fn parse_packet(
 
 #[cfg(test)]
 mod tests {
-    use super::safe_packet_timestamp;
+    use super::{safe_packet_timestamp, PpsCounter};
     use std::time::Duration;
 
     #[test]
@@ -204,6 +232,51 @@ mod tests {
         assert_eq!(safe_packet_timestamp(-1, 0), None);
         assert_eq!(safe_packet_timestamp(1, -1), None);
         assert_eq!(safe_packet_timestamp(1, 1_000_000), None);
+    }
+
+    #[test]
+    fn pps_counter_reports_finished_second_on_boundary() {
+        let mut counter = PpsCounter::default();
+        assert_eq!(counter.advance(100), None);
+        counter.record_match();
+        assert_eq!(counter.advance(100), None);
+        counter.record_match();
+        counter.record_match();
+        assert_eq!(counter.pending(), 3);
+
+        assert_eq!(counter.advance(101), Some(3));
+        assert_eq!(counter.current_sec(), 101);
+        assert_eq!(counter.pending(), 0);
+    }
+
+    #[test]
+    fn pps_counter_ignores_packets_that_were_not_recorded() {
+        let mut counter = PpsCounter::default();
+        // Packets that fail the filters are never recorded, so the second reports 0.
+        assert_eq!(counter.advance(100), None);
+        assert_eq!(counter.advance(100), None);
+        assert_eq!(counter.advance(101), Some(0));
+    }
+
+    #[test]
+    fn pps_counter_keeps_older_timestamps_in_the_current_second() {
+        let mut counter = PpsCounter::default();
+        counter.advance(100);
+        counter.record_match();
+        counter.advance(101);
+        assert_eq!(counter.advance(100), None);
+        counter.record_match();
+        assert_eq!(counter.current_sec(), 101);
+        assert_eq!(counter.pending(), 1);
+    }
+
+    #[test]
+    fn pps_counter_reports_one_value_after_a_gap() {
+        let mut counter = PpsCounter::default();
+        counter.advance(100);
+        counter.record_match();
+        assert_eq!(counter.advance(110), Some(1));
+        assert_eq!(counter.current_sec(), 110);
     }
 
     #[test]
