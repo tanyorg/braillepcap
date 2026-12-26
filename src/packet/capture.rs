@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::status::CaptureResult;
 use super::BatchUpdate;
 
 /// Pause between empty reads on a non-blocking live capture handle
@@ -27,7 +28,7 @@ pub fn spawn_capture_thread(
     replay_speed: f64,
     omit_nets: Vec<CidrMatcher>,
     observe_net: Option<CidrMatcher>,
-) {
+) -> thread::JoinHandle<CaptureResult> {
     thread::spawn(move || {
         let mut batch = Vec::with_capacity(10000);
         let mut last_flush = Instant::now();
@@ -39,12 +40,21 @@ pub fn spawn_capture_thread(
                 let mut start_pcap_ts: Option<Duration> = None;
                 let start_real_ts = Instant::now();
                 let mut pps_counter = PpsCounter::default();
+                let mut outcome: CaptureResult = Ok(());
 
-                while let Ok(packet) = cap.next_packet() {
-                    let Some(pkt_ts) = safe_packet_timestamp(
-                        packet.header.ts.tv_sec,
-                        i64::from(packet.header.ts.tv_usec),
-                    ) else {
+                loop {
+                    let packet = match cap.next_packet() {
+                        Ok(packet) => packet,
+                        Err(pcap::Error::NoMorePackets) => break,
+                        Err(err) => {
+                            outcome = Err(err.to_string());
+                            break;
+                        }
+                    };
+                    // tv_usec is i32 on macOS but i64 on Linux, so the conversion is a no-op there
+                    #[allow(clippy::useless_conversion)]
+                    let usec = i64::from(packet.header.ts.tv_usec);
+                    let Some(pkt_ts) = safe_packet_timestamp(packet.header.ts.tv_sec, usec) else {
                         continue;
                     };
                     let pps_to_send = pps_counter.advance(pkt_ts.as_secs());
@@ -104,9 +114,11 @@ pub fn spawn_capture_thread(
                         last_pcap_sec: Some(pps_counter.current_sec() as i64),
                     });
                 }
+                outcome
             }
             CapEngine::Live(mut cap) => {
                 let datalink = cap.get_datalink();
+                let mut outcome: CaptureResult = Ok(());
                 loop {
                     match cap.next_packet() {
                         Ok(packet) => {
@@ -125,7 +137,10 @@ pub fn spawn_capture_thread(
                             // Sleep briefly to avoid busy-waiting while the interface is idle.
                             thread::sleep(IDLE_POLL_INTERVAL);
                         }
-                        Err(_) => break,
+                        Err(err) => {
+                            outcome = Err(err.to_string());
+                            break;
+                        }
                     }
 
                     if batch.len() >= 10000 || last_flush.elapsed() >= flush_interval {
@@ -144,9 +159,10 @@ pub fn spawn_capture_thread(
                         last_flush = Instant::now();
                     }
                 }
+                outcome
             }
         }
-    });
+    })
 }
 
 /// Per-second packet counter for PCAP replay.

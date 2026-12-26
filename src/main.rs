@@ -38,7 +38,10 @@ use activity::{
     parse_address_target, parse_zoom_target, ActivityBuckets,
 };
 use cli::Args;
-use packet::{expand_path, parse_cidr, spawn_capture_thread, BatchUpdate, CapEngine, CidrMatcher};
+use packet::{
+    expand_path, parse_cidr, spawn_capture_thread, try_next_update, BatchUpdate, CapEngine,
+    CaptureState, CidrMatcher,
+};
 use rir::get_iana_rir;
 use ui::{get_color_and_style, BRAILLE_BIT_MAP, GRID_COLS, REQ_COLS, REQ_ROWS};
 
@@ -106,6 +109,8 @@ enum DetailFocus {
     Address32((u8, u8, u8, u8)),
 }
 
+// Every argument is a distinct piece of screen state that is cleared together
+#[allow(clippy::too_many_arguments)]
 fn reset_screen_state(
     activity: &mut ActivityBuckets,
     hold_duration: Duration,
@@ -186,7 +191,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         1.0
     };
 
-    spawn_capture_thread(engine, tx, ports, replay_speed, omit_nets, observe_net);
+    let mut capture_handle = Some(spawn_capture_thread(
+        engine,
+        tx,
+        ports,
+        replay_speed,
+        omit_nets,
+        observe_net,
+    ));
+    let mut capture_state = CaptureState::Running;
 
     // Terminal display setup
     enable_raw_mode()?;
@@ -232,6 +245,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Main rendering loop
     loop {
         let now = Instant::now();
+        // Set when the capture thread has ended and its sender was dropped
+        let mut capture_closed = false;
 
         if event::poll(Duration::from_millis(1))? {
             if let Event::Key(key) = event::read()? {
@@ -325,8 +340,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         _ => {}
                     },
-                    AppMode::Detail { .. } => match key.code {
-                        KeyCode::Esc => {
+                    AppMode::Detail { .. } => {
+                        if key.code == KeyCode::Esc {
                             app_mode = AppMode::Main;
                             reset_screen_state(
                                 &mut activity,
@@ -341,8 +356,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             terminal.clear()?;
                             terminal.flush()?;
                         }
-                        _ => {}
-                    },
+                    }
                 }
             }
         }
@@ -350,11 +364,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match app_mode {
             AppMode::Main => {
                 if is_paused {
-                    while rx.try_recv().is_ok() {}
+                    while try_next_update(&rx, &mut capture_closed).is_some() {}
                 } else {
                     activity.advance(now);
                     for _ in 0..64 {
-                        let Ok(update) = rx.try_recv() else { break };
+                        let Some(update) = try_next_update(&rx, &mut capture_closed) else {
+                            break;
+                        };
                         packet_count += update.count;
 
                         if let Some(exact_pps) = update.pps_stat {
@@ -405,7 +421,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             AppMode::ZoomInput { .. } | AppMode::Detail { .. } => {
                 for _ in 0..64 {
-                    let Ok(update) = rx.try_recv() else { break };
+                    let Some(update) = try_next_update(&rx, &mut capture_closed) else {
+                        break;
+                    };
                     if update.pps_stat.is_some() {
                         if detail_has_complete_pps_window {
                             if args.net.is_some() {
@@ -447,6 +465,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        if capture_closed {
+            if let Some(handle) = capture_handle.take() {
+                capture_state = CaptureState::from_join(handle.join());
+                if matches!(capture_state, CaptureState::Failed(_)) {
+                    // Do not keep showing the last rate of a capture that no longer runs
+                    pps = 0;
+                }
+            }
+        }
+
         terminal.draw(|f| {
             let size = f.area();
             let required_rows = if args.net.is_some() { REQ_ROWS + 8 } else { REQ_ROWS };
@@ -470,9 +498,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|matcher| format!(" [Net: {}/16]", Ipv4Addr::from(matcher.network)))
                 .unwrap_or_default();
             let pause_ind = if is_paused { " [PAUSED]" } else { "" };
+            let state_ind = match &capture_state {
+                CaptureState::Running => "",
+                CaptureState::Finished => " [FINISHED]",
+                CaptureState::Failed(_) => " [CAPTURE STOPPED]",
+            };
             let title_left = format!(
-                " BraillePcap [{}{}]{}{} ",
-                mode_label, pause_ind, net_ind, port_ind
+                " BraillePcap [{}{}{}]{}{} ",
+                mode_label, pause_ind, state_ind, net_ind, port_ind
             );
             let total_width = size.width as usize;
             let time_len = current_time_str.len();
@@ -554,6 +587,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let status_text = format!(" PPS: {:<7} | {} ", pps, rir_text);
             buf.set_string(0, status_y as u16, status_text, Style::default());
+
+            // The row below the status line reports why the capture is no longer running
+            let message_y = (status_y + 1) as u16;
+            match &capture_state {
+                CaptureState::Running => {}
+                CaptureState::Finished => {
+                    let text = if args.read_file.is_some() {
+                        " Replay finished. Press r to reset or q to quit. "
+                    } else {
+                        " Capture ended. Press q to quit. "
+                    };
+                    buf.set_string(
+                        0,
+                        message_y,
+                        text,
+                        Style::default().add_modifier(Modifier::DIM),
+                    );
+                }
+                CaptureState::Failed(message) => {
+                    buf.set_string(
+                        0,
+                        message_y,
+                        format!(" Capture stopped: {} ", message),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    );
+                }
+            }
 
             match &app_mode {
                 AppMode::Main => {}
