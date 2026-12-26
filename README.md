@@ -16,7 +16,8 @@ Terminal-based IPv4 traffic visualizer in Rust using Unicode Braille characters.
 
 ## Requirements
 
-- **Terminal Size**: Minimum **134 x 63** characters
+- **Terminal Size**: Minimum **134 x 62** characters (**134 x 70** with `--net`).
+  If the terminal is smaller, only a "Screen too small" message is shown.
 - **Font**: Terminal font with Unicode Braille Patterns support (`U+2800`–`U+28FF`)
 
 ## Supported Platforms
@@ -61,6 +62,17 @@ LIBPCAP_VER=1.10.0 cargo build --release
 | `--buffer-size <MB>` | `-b` | Capture buffer size in MB for live capture | `8` |
 | `--help` | `-h` | Print help information | - |
 | `--version` | `-V` | Print version information | - |
+
+## Filters
+
+- **Source address**: Grid position, color, `--omit`, and `--net` all use the
+  **source** IPv4 address of each packet.
+- **Port**: `--port` matches the **destination** port of TCP and UDP packets only.
+  Other protocols and non-first IP fragments are dropped while `--port` is set.
+- **IPv4 only**: IPv6, ARP, and other non-IPv4 traffic is never shown or counted.
+  Sources in Class D/E space (224.0.0.0 and above) are not shown either.
+- **`--omit`** takes one or more space-separated CIDRs, for example
+  `-o 10.0.0.0/8 192.168.0.0/16`.
 
 ## Usage
 
@@ -113,12 +125,27 @@ layout is used. The entered address must be inside the observed `/16` network.
 
 | Key | Action |
 | --- | --- |
-| `Space` | Pause / Resume visualization |
+| `Space` | Pause / Resume the display (capture keeps running; packets are dropped while paused) |
 | `r` | Clear screen & reset packet counters |
 | `z` / `Z` | Open the `/16` detail view |
 | `Enter` | Open the detail view for the entered address |
-| `Esc` | Cancel input or return from the detail view |
+| `Esc` | Cancel input or return from the detail view (also resets the screen statistics) |
 | `q` | Quit application |
+
+While the zoom input or the detail view is open, the main view is not updated.
+Returning to the main view starts from a cleared screen, with the dots, the RIR
+summary, and the PPS counter reset, as with `r`.
+
+## Status Indicators
+
+The title bar shows the state of the capture thread:
+
+- `[PAUSED]`: the display is paused with `Space`.
+- `[FINISHED]`: the PCAP file was read to the end. The last dots fade out after the
+  hold time. Press `r` to clear the screen or `q` to quit.
+- `[CAPTURE STOPPED]`: the capture thread stopped with an error, for example when
+  the interface goes down. The reason is shown on the line below the status line,
+  and the PPS counter is reset to 0.
 
 ## Technical Note: Braille Grid & Color Representation
 
@@ -131,6 +158,13 @@ To balance spatial density with attribute visualization:
 
 In other words, a red cell means the cell was significantly more active than a cyan cell in the current viewing window, but it does not mean the underlying /24 is generating a precise PPS value. For exact traffic rate information, use the global PPS counter in the status line.
 
+The status-line PPS counts only IPv4 packets that pass the active filters
+(`--port`, `--omit`, `--net`) and are not in Class D/E space. Non-IPv4 traffic
+such as IPv6 or ARP is not counted. Live capture and PCAP replay use the same
+definition, so PPS matches the dots, the RIR summary, and the detail view. The
+position, color, `--omit`, and `--net` all use the source IPv4 address, while
+`--port` matches the destination port.
+
 The detail view displays per-network PPS values from an independent one-second
 accumulator. During PCAP replay, the first second boundary after opening the
 detail view is discarded so that the first displayed value always represents a
@@ -138,6 +172,19 @@ complete second. The global PPS and RIR summary are updated in batches to keep
 CPU usage low during high-volume captures. Recent activity is maintained in
 fixed 100ms counter buckets instead of per-packet timestamps, reducing memory
 use and avoiding large periodic cleanup operations.
+
+### RIR Summary
+
+The RIR summary is an approximation. Each packet is attributed by the **first octet
+of its source address** using a fixed table, and unlisted `/8` blocks default to
+ARIN. Some `/8` blocks are shared between registries, so individual addresses may be
+attributed to the wrong one.
+
+Special-purpose ranges are not separated, except `10.0.0.0/8` (Private), `127.0.0.0/8`
+(Loopback), and the Class D/E space. For example, `172.16.0.0/12`, `192.168.0.0/16`,
+`169.254.0.0/16`, and `100.64.0.0/10` are attributed by their first octet and usually
+appear as ARIN. With `--net`, the first octet is fixed, so the summary shows a single
+registry and carries no information.
 
 ## License
 

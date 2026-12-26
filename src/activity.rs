@@ -102,10 +102,13 @@ pub fn detail_activity_cells(
     cells
 }
 
+/// Four consecutive addresses in the `--net` detail view: first address, last address, count
+pub type AddressCell = ((u8, u8, u8, u8), (u8, u8, u8, u8), usize);
+
 pub fn address_detail_activity_cells(
     focus: (u8, u8, u8, u8),
     activity_by_address: &HashMap<(u8, u8, u8, u8), usize>,
-) -> Vec<((u8, u8, u8, u8), (u8, u8, u8, u8), usize)> {
+) -> Vec<AddressCell> {
     let first_address = u32::from(Ipv4Addr::new(focus.0, focus.1, focus.2, focus.3));
     let mut cells = Vec::with_capacity(16);
 

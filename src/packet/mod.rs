@@ -4,9 +4,11 @@
 pub mod capture;
 pub mod os;
 pub mod parser;
+pub mod status;
 
 pub use capture::{spawn_capture_thread, CapEngine};
 pub use parser::{expand_path, parse_cidr, CidrMatcher};
+pub use status::{try_next_update, CaptureState};
 
 pub struct BatchUpdate {
     pub dots: Vec<(u8, u8, u8, u8)>,
